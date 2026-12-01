@@ -1,9 +1,18 @@
 import * as THREE from 'three';
 import { AudioSynth } from './AudioSynth';
 import { BIOMES, createBlendedBiomeState, updateBlendedBiome } from './Biomes';
+import {
+  checkObstacleHit,
+  checkPrismHit,
+  getBaseSpeed,
+  LANE_X,
+  MIN_BASE_SPEED,
+  ORB_RADIUS,
+  stepLateralPosition,
+} from './GameplayBalance';
 import { InputController } from './InputController';
 import { OrbSkin } from './Skins';
-import { LANE_X, WorldGenerator } from './WorldGenerator';
+import { WorldGenerator } from './WorldGenerator';
 
 export type GamePhase = 'title' | 'playing' | 'paused' | 'gameover';
 
@@ -34,10 +43,9 @@ export interface EngineCallbacks {
   onPauseChanged: (paused: boolean) => void;
 }
 
-const ORB_RADIUS = 0.6;
-const GRAVITY = -46;
-const JUMP_VELOCITY = 17.6;
-const RAMP_VELOCITY = 22.8;
+const GRAVITY = -44;
+const JUMP_VELOCITY = 18.2;
+const RAMP_VELOCITY = 23.0;
 const SLAM_VELOCITY = -44;
 const OVERDRIVE_PRISMS_REQUIRED = 10;
 const OVERDRIVE_DURATION = 7.0;
@@ -83,7 +91,8 @@ export class GameEngine {
   private squashXZ = 1;
 
   // Speed & Flow
-  private baseSpeed = 30;
+  private baseSpeed = MIN_BASE_SPEED;
+  private runElapsedTime = 0;
   private boostTimer = 0;
   private invulnTimer = 0;
   private hitStopTimer = 0;
@@ -189,9 +198,10 @@ export class GameEngine {
     this.squashY = 1;
     this.squashXZ = 1;
 
-    this.baseSpeed = 30;
+    this.baseSpeed = MIN_BASE_SPEED;
+    this.runElapsedTime = 0;
     this.boostTimer = 0;
-    this.invulnTimer = 0.8;
+    this.invulnTimer = 1.5;
     this.hitStopTimer = 0;
     this.shakeIntensity = 0;
 
@@ -255,7 +265,7 @@ export class GameEngine {
     this.usedReviveThisRun = true;
     this.phase = 'playing';
     this.input.setEnabled(true);
-    this.invulnTimer = 2.6;
+    this.invulnTimer = 3.0;
     this.playerY = ORB_RADIUS + 1.2;
     this.velocityY = 4;
     this.grounded = false;
@@ -272,6 +282,7 @@ export class GameEngine {
     if (next !== this.targetLane) {
       this.targetLane = next;
       this.audio.playLaneShift();
+      vibrateSafe(8);
     }
   }
 
@@ -393,8 +404,9 @@ export class GameEngine {
   }
 
   private updateGameplay(dt: number): void {
-    // 1. Speed progression & timers
-    this.baseSpeed = Math.min(58, 30 + this.distanceMeters * 0.014);
+    // 1. Speed & difficulty progression driven smoothly by elapsed survival time
+    this.runElapsedTime += dt;
+    this.baseSpeed = getBaseSpeed(this.runElapsedTime);
     if (this.boostTimer > 0) this.boostTimer -= dt;
     if (this.invulnTimer > 0) this.invulnTimer -= dt;
     if (this.shakeIntensity > 0) this.shakeIntensity = Math.max(0, this.shakeIntensity - dt * 2.6);
@@ -412,14 +424,14 @@ export class GameEngine {
         this.overdriveActive = false;
         this.overdriveTimer = 0;
         this.overdriveCharge = 0;
-        this.invulnTimer = Math.max(this.invulnTimer, 0.85);
+        this.invulnTimer = Math.max(this.invulnTimer, 1.2);
         this.audio.setOverdriveIntensity(false);
         this.callbacks.onOverdriveState(false);
       }
     }
 
-    const boostBonus = this.boostTimer > 0 ? 14 : 0;
-    const overdriveBonus = this.overdriveActive ? 11 : 0;
+    const boostBonus = this.boostTimer > 0 ? 9 : 0;
+    const overdriveBonus = this.overdriveActive ? 8 : 0;
     const speed = this.baseSpeed + boostBonus + overdriveBonus;
 
     // 2. Forward movement & distance
@@ -427,14 +439,13 @@ export class GameEngine {
     this.playerZ -= dz;
     this.distanceMeters += dz * 0.55;
 
-    // 3. Smooth horizontal lane steering + realistic banking roll
+    // 3. Snappy, zero-lag horizontal lane steering + realistic banking roll
     const targetX = LANE_X[this.targetLane];
     const prevX = this.playerX;
-    const lerpAlpha = 1 - Math.exp(-15.5 * dt);
-    this.playerX += (targetX - this.playerX) * lerpAlpha;
+    this.playerX = stepLateralPosition(this.playerX, targetX, dt);
     const lateralVel = (this.playerX - prevX) / Math.max(dt, 0.001);
-    const targetRoll = THREE.MathUtils.clamp(-lateralVel * 0.042, -0.58, 0.58);
-    this.rollAngle += (targetRoll - this.rollAngle) * (1 - Math.exp(-14 * dt));
+    const targetRoll = THREE.MathUtils.clamp(-lateralVel * 0.028, -0.44, 0.44);
+    this.rollAngle += (targetRoll - this.rollAngle) * (1 - Math.exp(-18 * dt));
 
     // 4. Vertical jump / coyote-time / gravity slam physics
     if (this.grounded) {
@@ -510,7 +521,7 @@ export class GameEngine {
       this.elapsedTime,
       this.playerZ,
       this.playerPosScratch,
-      this.distanceMeters,
+      this.runElapsedTime,
       true,
       this.overdriveActive,
       this.prismStreak,
@@ -559,11 +570,7 @@ export class GameEngine {
   private checkPrismCollisions(): void {
     for (const p of this.world.prisms) {
       if (!p.active) continue;
-      if (Math.abs(p.z - this.playerZ) > 1.55) continue;
-
-      const dx = p.x - this.playerX;
-      const dy = p.y - this.playerY;
-      if (dx * dx + dy * dy < 1.45 * 1.45) {
+      if (checkPrismHit(this.playerX, this.playerY, this.playerZ, p.x, p.y, p.z)) {
         p.active = false;
         p.group.visible = false;
 
@@ -601,12 +608,7 @@ export class GameEngine {
   private checkObstacleCollisions(speed: number): void {
     for (const o of this.world.obstacles) {
       if (!o.active) continue;
-      if (Math.abs(o.z - this.playerZ) > 1.25) continue;
-
-      const hitX = Math.abs(o.x - this.playerX) < 1.18;
-      const hitY = this.playerY - ORB_RADIUS < o.height - 0.18;
-
-      if (hitX && hitY) {
+      if (checkObstacleHit(this.playerX, this.playerY, this.playerZ, o.x, o.z, o.height)) {
         if (this.overdriveActive) {
           // Visceral Overdrive crystal shatter!
           o.active = false;
@@ -661,16 +663,17 @@ export class GameEngine {
     const shakeX = (Math.random() - 0.5) * this.shakeIntensity;
     const shakeY = (Math.random() - 0.5) * this.shakeIntensity;
 
-    const targetCamX = this.playerX * 0.58;
+    const targetCamX = this.playerX * 0.5;
     const targetCamY = 3.75 + Math.max(0, (this.playerY - ORB_RADIUS) * 0.32);
-    const camFollow = 1 - Math.exp(-10 * dt);
+    const camFollow = 1 - Math.exp(-13 * dt);
 
     this.camera.position.x += (targetCamX - this.camera.position.x) * camFollow + shakeX;
     this.camera.position.y += (targetCamY - this.camera.position.y) * camFollow + shakeY;
     this.camera.position.z = this.playerZ + 8.6;
 
-    this.camLookScratch.set(this.playerX * 0.32, 1.35 + (this.playerY - ORB_RADIUS) * 0.2, this.playerZ - 16);
+    this.camLookScratch.set(this.playerX * 0.35, 1.35 + (this.playerY - ORB_RADIUS) * 0.2, this.playerZ - 16);
     this.camera.lookAt(this.camLookScratch);
+    this.camera.rotation.z += this.rollAngle * 0.055;
   }
 
   private getMultiplier(): number {

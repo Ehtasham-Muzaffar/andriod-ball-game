@@ -1,11 +1,19 @@
 import * as THREE from 'three';
 import { BlendedBiomeState } from './Biomes';
+import {
+  chooseReachableOpenLane,
+  getMaxBlockedLanes,
+  getMinObstacleSegmentGap,
+  getMovingBarrierSpeed,
+  getTimeDifficulty,
+  LANE_WIDTH,
+  LANE_X,
+  SEGMENT_COUNT,
+  SEGMENT_LENGTH,
+} from './GameplayBalance';
 import { OrbSkin } from './Skins';
 
-export const LANE_WIDTH = 2.65;
-export const LANE_X = [-LANE_WIDTH, 0, LANE_WIDTH] as const;
-export const SEGMENT_LENGTH = 16;
-export const SEGMENT_COUNT = 18;
+export { LANE_WIDTH, LANE_X, SEGMENT_COUNT, SEGMENT_LENGTH };
 
 export interface TrackSegment {
   group: THREE.Group;
@@ -137,6 +145,8 @@ export class WorldGenerator {
   private readonly tmpColor = new THREE.Color();
   private furthestSegmentZ = 0;
   private spawnCounter = 0;
+  private segmentsSinceObstacle = 0;
+  private lastOpenLane = 1;
 
   constructor(scene: THREE.Scene, initialSkin: OrbSkin) {
     this.scene = scene;
@@ -654,6 +664,8 @@ export class WorldGenerator {
 
   public resetWorld(spawnHazards: boolean): void {
     this.spawnCounter = 0;
+    this.segmentsSinceObstacle = 0;
+    this.lastOpenLane = 1;
 
     for (const o of this.obstacles) {
       o.active = false;
@@ -708,7 +720,7 @@ export class WorldGenerator {
     time: number,
     playerZ: number,
     playerPos: THREE.Vector3,
-    distanceMeters: number,
+    runTimeSeconds: number,
     spawnHazards: boolean,
     isOverdrive: boolean,
     comboStreak: number,
@@ -730,7 +742,7 @@ export class WorldGenerator {
         seg.boostConsumed = false;
 
         if (spawnHazards) {
-          this.populateSegment(seg, distanceMeters);
+          this.populateSegment(seg, runTimeSeconds);
         }
       }
     }
@@ -928,74 +940,84 @@ export class WorldGenerator {
     }
   }
 
-  private populateSegment(seg: TrackSegment, distanceMeters: number): void {
+  private populateSegment(seg: TrackSegment, runTimeSeconds: number): void {
     this.spawnCounter++;
-    const difficulty = Math.min(1, distanceMeters / 1600);
+    this.segmentsSinceObstacle++;
     const zCenter = seg.z;
+    const minGap = getMinObstacleSegmentGap(runTimeSeconds);
 
-    // 1. Occasionally add a Boost Pad or Jump Ramp
-    const roll = Math.random();
-    let blockedLaneForFeature = -1;
-
-    if (this.spawnCounter % 5 === 0 && roll < 0.52) {
-      const rampLane = Math.floor(Math.random() * 3);
-      seg.hasRamp = true;
-      seg.rampLane = rampLane;
-      seg.rampMesh.position.set(LANE_X[rampLane], 0.52, 2.2);
-      seg.rampMesh.visible = true;
-      blockedLaneForFeature = rampLane;
-
-      // Arc of 3 prisms flying above the ramp
-      this.spawnPrism(rampLane, 2.2, zCenter - 1.5);
-      this.spawnPrism(rampLane, 3.1, zCenter - 4.8);
-      this.spawnPrism(rampLane, 2.2, zCenter - 8.0);
+    // Breathing room segment: spawn inviting prism lines or a boost pad/ramp (NO obstacles!)
+    if (this.segmentsSinceObstacle < minGap) {
+      if (this.spawnCounter % 5 === 0) {
+        const boostLane = this.lastOpenLane;
+        seg.hasBoost = true;
+        seg.boostLane = boostLane;
+        seg.boostConsumed = false;
+        seg.boostMesh.position.set(LANE_X[boostLane], 0.025, 0);
+        seg.boostMesh.visible = true;
+      }
+      // Flow-state prism line guiding the player along the safe lane
+      if (this.segmentsSinceObstacle === 1) {
+        this.spawnPrism(this.lastOpenLane, 1.05, zCenter + 3.2);
+        this.spawnPrism(this.lastOpenLane, 1.05, zCenter - 1.6);
+      }
       return;
-    } else if (this.spawnCounter % 4 === 0 && roll > 0.58) {
-      const boostLane = Math.floor(Math.random() * 3);
-      seg.hasBoost = true;
-      seg.boostLane = boostLane;
-      seg.boostConsumed = false;
-      seg.boostMesh.position.set(LANE_X[boostLane], 0.025, 0);
-      seg.boostMesh.visible = true;
-      blockedLaneForFeature = boostLane;
     }
 
-    // 2. Spawn Crystal Obstacles (always leave at least 1 safe lane)
+    // Time for an obstacle wave or jump ramp feature
+    this.segmentsSinceObstacle = 0;
+    const openLane = chooseReachableOpenLane(this.lastOpenLane);
+    this.lastOpenLane = openLane;
+
+    // Occasionally spawn a scenic Jump Ramp with a 3-prism aerial arc
+    const roll = Math.random();
+    if (this.spawnCounter % 7 === 0 && roll < 0.55) {
+      seg.hasRamp = true;
+      seg.rampLane = openLane;
+      seg.rampMesh.position.set(LANE_X[openLane], 0.52, 2.2);
+      seg.rampMesh.visible = true;
+
+      this.spawnPrism(openLane, 2.2, zCenter - 1.5);
+      this.spawnPrism(openLane, 3.1, zCenter - 4.8);
+      this.spawnPrism(openLane, 2.2, zCenter - 8.0);
+      return;
+    }
+
+    const maxBlocked = getMaxBlockedLanes(runTimeSeconds);
+    const difficulty = getTimeDifficulty(runTimeSeconds);
     const pattern = Math.random();
-    if (distanceMeters > 180 && pattern < 0.18 + difficulty * 0.15) {
-      // Moving crystal barrier gliding across center
-      this.spawnObstacle('moving', 1, zCenter);
-      this.spawnPrism(Math.random() < 0.5 ? 0 : 2, 1.05, zCenter - 5.5);
-    } else if (pattern < 0.55) {
-      // Two-lane crystal wall (1 clean open lane)
-      const openLane = blockedLaneForFeature !== -1 ? blockedLaneForFeature : Math.floor(Math.random() * 3);
+    const singleWallChance = Math.max(0.18, 0.58 - difficulty * 0.4);
+
+    if (runTimeSeconds >= 35 && pattern < 0.1 + difficulty * 0.16) {
+      // Moving crystal barrier enters after 35s and speeds up with time
+      this.spawnObstacle('moving', 1, zCenter, runTimeSeconds);
+      this.spawnPrism(openLane, 1.05, zCenter - 6.0);
+    } else if (maxBlocked === 1 || pattern < singleWallChance) {
+      // Single-lane crystal wall (2 open lanes!) + rewarding prisms in openLane
+      const blockedLane = (openLane + (Math.random() < 0.5 ? 1 : 2)) % 3;
+      this.spawnObstacle('wall', blockedLane, zCenter, runTimeSeconds);
+      this.spawnPrism(openLane, 1.05, zCenter + 2.8);
+      this.spawnPrism(openLane, 1.05, zCenter - 2.8);
+    } else if (pattern < singleWallChance + 0.28) {
+      // Jumpable low crystal hurdle in one lane + 1 wall, leaving openLane clear too
+      const hurdleLane = (openLane + 1) % 3;
+      this.spawnObstacle('hurdle', hurdleLane, zCenter, runTimeSeconds);
+      this.spawnPrism(hurdleLane, 2.55, zCenter);
+      const wallLane = (openLane + 2) % 3;
+      this.spawnObstacle('wall', wallLane, zCenter, runTimeSeconds);
+    } else {
+      // Two-lane crystal wall with guaranteed reachable openLane (more frequent as time passes)
       for (let lane = 0; lane < 3; lane++) {
         if (lane !== openLane) {
-          this.spawnObstacle('wall', lane, zCenter);
+          this.spawnObstacle('wall', lane, zCenter, runTimeSeconds);
         }
       }
-      // Reward prisms down the open lane
-      this.spawnPrism(openLane, 1.05, zCenter + 2.6);
-      this.spawnPrism(openLane, 1.05, zCenter - 2.6);
-    } else if (pattern < 0.82) {
-      // Jumpable low crystal hurdle with elevated prism above it
-      const lane = Math.floor(Math.random() * 3);
-      this.spawnObstacle('hurdle', lane, zCenter);
-      this.spawnPrism(lane, 2.55, zCenter);
-      const sideLane = (lane + (Math.random() < 0.5 ? 1 : 2)) % 3;
-      this.spawnObstacle('wall', sideLane, zCenter);
-    } else {
-      // Single crystal wall + 3-prism slalom line
-      const wallLane = Math.floor(Math.random() * 3);
-      this.spawnObstacle('wall', wallLane, zCenter);
-      const prismLane = (wallLane + 1) % 3;
-      this.spawnPrism(prismLane, 1.05, zCenter + 4);
-      this.spawnPrism(prismLane, 1.05, zCenter);
-      this.spawnPrism(prismLane, 1.05, zCenter - 4);
+      this.spawnPrism(openLane, 1.05, zCenter + 2.4);
+      this.spawnPrism(openLane, 1.05, zCenter - 2.4);
     }
   }
 
-  private spawnObstacle(kind: ObstacleKind, lane: number, z: number): void {
+  private spawnObstacle(kind: ObstacleKind, lane: number, z: number, runTimeSeconds = 0): void {
     for (const o of this.obstacles) {
       if (o.active) continue;
       o.active = true;
@@ -1005,8 +1027,8 @@ export class WorldGenerator {
       o.x = o.baseX;
       o.z = z;
       o.movePhase = Math.random() * Math.PI * 2;
-      o.moveSpeed = kind === 'moving' ? 2.1 + Math.random() * 1.1 : 0;
-      o.moveRange = kind === 'moving' ? LANE_WIDTH : 0;
+      o.moveSpeed = kind === 'moving' ? getMovingBarrierSpeed(runTimeSeconds) : 0;
+      o.moveRange = kind === 'moving' ? LANE_WIDTH * 0.92 : 0;
 
       if (kind === 'hurdle') {
         o.height = 1.05;

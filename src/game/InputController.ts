@@ -10,16 +10,24 @@ export class InputController {
   private cb: InputCallbacks;
   private enabled = false;
 
-  private pointerActive = false;
+  private activePointerId: number | null = null;
   private startX = 0;
   private startY = 0;
-  private lastStepX = 0;
+  private anchorX = 0;
+  private lastStepDir: -1 | 0 | 1 = 0;
+  private lastStepTime = 0;
   private swipeConsumedVertical = false;
   private horizontalStepsTaken = 0;
   private pointerDownTime = 0;
 
-  private readonly SWIPE_X_THRESHOLD = 36;
-  private readonly SWIPE_Y_THRESHOLD = 34;
+  // Tuned for mobile thumbs: instant 1st lane response, smooth intentional 2-lane sweep, zero accidental overshoot
+  private readonly FIRST_SWIPE_X = 24;
+  private readonly FOLLOWUP_SWIPE_X = 74;
+  private readonly REVERSE_SWIPE_X = 28;
+  private readonly FOLLOWUP_COOLDOWN_MS = 85;
+  private readonly SWIPE_Y_THRESHOLD = 32;
+  private readonly TAP_MAX_DIST = 16;
+  private readonly TAP_MAX_MS = 230;
 
   constructor(target: HTMLElement, callbacks: InputCallbacks) {
     this.target = target;
@@ -30,7 +38,7 @@ export class InputController {
   public setEnabled(enabled: boolean): void {
     this.enabled = enabled;
     if (!enabled) {
-      this.pointerActive = false;
+      this.activePointerId = null;
     }
   }
 
@@ -53,48 +61,83 @@ export class InputController {
   private onPointerDown = (e: PointerEvent): void => {
     if (!this.enabled) return;
     if (e.button !== 0 && e.pointerType === 'mouse') return;
+    if (this.activePointerId !== null) return;
 
-    this.pointerActive = true;
+    this.activePointerId = e.pointerId;
     this.startX = e.clientX;
     this.startY = e.clientY;
-    this.lastStepX = e.clientX;
+    this.anchorX = e.clientX;
+    this.lastStepDir = 0;
+    this.lastStepTime = 0;
     this.swipeConsumedVertical = false;
     this.horizontalStepsTaken = 0;
     this.pointerDownTime = performance.now();
   };
 
   private onPointerMove = (e: PointerEvent): void => {
-    if (!this.enabled || !this.pointerActive) return;
+    if (!this.enabled || this.activePointerId !== e.pointerId) return;
 
-    const dxFromStep = e.clientX - this.lastStepX;
-    const dy = e.clientY - this.startY;
+    const now = performance.now();
+    const dxFromAnchor = e.clientX - this.anchorX;
+    const totalDx = e.clientX - this.startX;
+    const totalDy = e.clientY - this.startY;
+    const absDx = Math.abs(dxFromAnchor);
+    const absTotalDy = Math.abs(totalDy);
 
-    // Immediate responsive horizontal lane drag / swipe
-    if (Math.abs(dxFromStep) >= this.SWIPE_X_THRESHOLD) {
-      const dir: -1 | 1 = dxFromStep > 0 ? 1 : -1;
-      this.cb.onLaneDelta(dir);
-      this.lastStepX = e.clientX;
-      this.horizontalStepsTaken++;
+    // 1. Check vertical swipe (Jump / Slam) only if clearly more vertical than horizontal
+    if (
+      !this.swipeConsumedVertical &&
+      absTotalDy >= this.SWIPE_Y_THRESHOLD &&
+      absTotalDy > Math.abs(totalDx) * 1.35
+    ) {
+      this.swipeConsumedVertical = true;
+      if (totalDy < 0) {
+        this.cb.onJump();
+      } else {
+        this.cb.onSlam();
+      }
       return;
     }
 
-    // Vertical swipe up (jump) or down (gravity slam)
-    if (!this.swipeConsumedVertical && Math.abs(dy) >= this.SWIPE_Y_THRESHOLD) {
-      const totalDx = Math.abs(e.clientX - this.startX);
-      if (Math.abs(dy) > totalDx * 1.1) {
-        this.swipeConsumedVertical = true;
-        if (dy < 0) {
-          this.cb.onJump();
-        } else {
-          this.cb.onSlam();
-        }
+    // 2. Horizontal lane steering with anti-overshoot flick guard
+    const dir: -1 | 1 = dxFromAnchor > 0 ? 1 : -1;
+
+    if (this.horizontalStepsTaken === 0) {
+      // First lane shift: super responsive, requires horizontal dominance over vertical
+      if (absDx >= this.FIRST_SWIPE_X && Math.abs(totalDx) >= absTotalDy * 0.9) {
+        this.triggerHorizontalStep(dir, e.clientX, now);
+      }
+      return;
+    }
+
+    // Subsequent movement during the same continuous touch:
+    if (dir !== this.lastStepDir) {
+      // Snappy counter-steer when user reverses thumb direction
+      if (absDx >= this.REVERSE_SWIPE_X) {
+        this.triggerHorizontalStep(dir, e.clientX, now);
+      }
+    } else {
+      // Same direction: require a deliberate long drag + brief cooldown so one quick flick never jumps 2 lanes
+      if (
+        absDx >= this.FOLLOWUP_SWIPE_X &&
+        now - this.lastStepTime >= this.FOLLOWUP_COOLDOWN_MS
+      ) {
+        this.triggerHorizontalStep(dir, e.clientX, now);
       }
     }
   };
 
+  private triggerHorizontalStep(dir: -1 | 1, clientX: number, now: number): void {
+    this.cb.onLaneDelta(dir);
+    this.anchorX = clientX;
+    this.lastStepDir = dir;
+    this.lastStepTime = now;
+    this.horizontalStepsTaken++;
+  }
+
   private onPointerUp = (e: PointerEvent): void => {
-    if (!this.pointerActive) return;
-    this.pointerActive = false;
+    if (this.activePointerId !== e.pointerId) return;
+    this.activePointerId = null;
     if (!this.enabled) return;
 
     const dt = performance.now() - this.pointerDownTime;
@@ -104,8 +147,8 @@ export class InputController {
     if (
       !this.swipeConsumedVertical &&
       this.horizontalStepsTaken === 0 &&
-      dt < 260 &&
-      totalDist < 18
+      dt < this.TAP_MAX_MS &&
+      totalDist < this.TAP_MAX_DIST
     ) {
       this.cb.onJump();
     }
