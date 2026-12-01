@@ -1,0 +1,18 @@
+# Dependencies & Web Build
+node_modules/
+dist/
+.vite/
+*.local
+
+# Android / Gradle build outputs & machine-local SDK path
+android/.gradle/
+android/build/
+android/app/build/
+android/capacitor-cordova-android-plugins/build/
+android/local.properties
+android/.idea/
+*.iml
+
+# OS & Editor
+.DS_Store
+Thumbs.db
